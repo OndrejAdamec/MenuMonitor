@@ -7,12 +7,14 @@ MenuMonitor v1.1.0 makes the app more useful as a quick "what is slowing down my
 ### New
 
 - Added a health summary for CPU, memory, disk, and battery pressure.
-- Added custom menu bar display options: CPU/RAM, CPU, RAM, disk, battery, or network speed.
-- Added live network download and upload speed in the main panel.
+- Added native window and Dock behavior so the app is visible like a normal macOS app.
 - Improved the README with a clearer pitch, privacy note, screenshot, and build instructions.
 
 ### Changed
 
+- Removed the menu-bar mode and menu-bar display picker.
+- Removed network monitoring because it was unreliable in this build.
+- Kept the Top list picker focused on CPU and RAM.
 - Removed unsupported GPU and Power options from the top-app ranking picker.
 - Kept GPU and Power as normal system summary rows instead of rankings.
 
