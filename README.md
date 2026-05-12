@@ -1,25 +1,47 @@
 # MenuMonitor
 
-MenuMonitor is a lightweight macOS menu bar app for monitoring essential system stats in real time.
+MenuMonitor is a lightweight macOS menu bar app that helps you quickly see what is slowing down your Mac.
 
-It displays key information such as CPU usage, memory usage, disk usage, network status, power state, and top running apps directly from the menu bar.
+It shows CPU, memory, disk, network, battery, GPU, and top app usage from a compact menu bar panel. The app is designed for people who want a fast answer without opening Activity Monitor.
+
+<img width="442" height="662" alt="MenuMonitor screenshot" src="https://github.com/user-attachments/assets/7f9e769f-004c-4b84-81da-5a3199475871" />
 
 ## Features
 
+- Custom menu bar display: CPU/RAM, CPU, RAM, disk, battery, or network speed
+- Quick health summary that highlights CPU, memory, disk, or battery pressure
 - CPU usage monitoring
 - Memory usage monitoring
-- Disk usage overview
-- Network status detection
-- Battery / power status
+- Disk usage and free-space overview
+- Network status plus live download/upload speed
+- Battery and power status
+- GPU information
 - Top running apps by:
   - CPU
   - RAM
   - Network
 - Native macOS menu bar integration
-- Built with Swift and AppKit/SwiftUI
+- Private by design: stats stay on your Mac
 
 ## Requirements
 
 - macOS 13 or newer
 - Xcode / Swift toolchain with Swift 6 support
-- <img width="442" height="662" alt="Snímek obrazovky 2026-04-06 v 11 01 36" src="https://github.com/user-attachments/assets/7f9e769f-004c-4b84-81da-5a3199475871" />
+
+## Build
+
+```bash
+cd MenuMonitor-1
+swift build --configuration release
+```
+
+To create the `.app` bundle:
+
+```bash
+cd MenuMonitor-1
+./build_app.sh
+```
+
+## Privacy
+
+MenuMonitor reads local macOS system information only. It does not upload, track, or sell usage data.
