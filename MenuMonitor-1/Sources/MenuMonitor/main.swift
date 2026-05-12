@@ -1,7 +1,6 @@
 import SwiftUI
 import AppKit
 import Foundation
-import Network
 import IOKit.ps
 import Metal
 import Darwin
@@ -48,15 +47,9 @@ struct DiskInfo {
     }
 }
 
-struct NetworkSpeed {
-    let downloadBytesPerSecond: Double
-    let uploadBytesPerSecond: Double
-}
-
 enum TopMode: String, CaseIterable, Identifiable {
     case cpu
     case ram
-    case network
 
     var id: String { rawValue }
 
@@ -64,29 +57,6 @@ enum TopMode: String, CaseIterable, Identifiable {
         switch self {
         case .cpu: return "CPU"
         case .ram: return "RAM"
-        case .network: return "Network"
-        }
-    }
-}
-
-enum MenuBarMetric: String, CaseIterable, Identifiable {
-    case cpuRam
-    case cpu
-    case ram
-    case disk
-    case battery
-    case network
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .cpuRam: return "CPU / RAM"
-        case .cpu: return "CPU"
-        case .ram: return "RAM"
-        case .disk: return "Disk"
-        case .battery: return "Battery"
-        case .network: return "Network"
         }
     }
 }
@@ -158,89 +128,23 @@ struct SystemHealth {
     }
 }
 
-extension MenuBarMetric {
-    func labelText(
-        cpuUsage: Double,
-        ramPercent: Double,
-        diskFraction: Double,
-        powerInfo: PowerInfo,
-        networkSpeed: NetworkSpeed
-    ) -> String {
-        switch self {
-        case .cpuRam:
-            return "\(Self.percent(cpuUsage)) / \(Self.percent(ramPercent))"
-        case .cpu:
-            return "CPU \(Self.percent(cpuUsage))"
-        case .ram:
-            return "RAM \(Self.percent(ramPercent))"
-        case .disk:
-            return "Disk \(Self.percent(diskFraction * 100))"
-        case .battery:
-            if let percentage = powerInfo.percentage {
-                return "Bat \(percentage)%"
-            }
-            return powerInfo.stateText
-        case .network:
-            return "↓ \(Self.speed(networkSpeed.downloadBytesPerSecond))"
-        }
-    }
-
-    private static func percent(_ value: Double) -> String {
-        String(format: "%.0f%%", value)
-    }
-
-    private static func speed(_ bytesPerSecond: Double) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useKB, .useMB, .useGB]
-        formatter.countStyle = .binary
-        formatter.includesUnit = true
-        formatter.isAdaptive = true
-        return "\(formatter.string(fromByteCount: Int64(bytesPerSecond)))/s"
-    }
-}
-
 final class SystemMonitor: ObservableObject, @unchecked Sendable {
     @Published var cpuUsage: Double = 0
     @Published var memoryUsedBytes: UInt64 = 0
     @Published var memoryTotalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     @Published var diskInfo = DiskInfo(totalBytes: 0, freeBytes: 0)
-    @Published var networkStatusText: String = "Checking…"
-    @Published var networkSpeed = NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
     @Published var powerInfo = PowerInfo(isOnBattery: false, percentage: nil, stateText: "Unknown")
     @Published var gpuInfo: GPUInfo?
     @Published var topRows: [RankedAppUsage] = []
     @Published var topMode: TopMode = .cpu
 
     private let processLimit = 5
-    private let pathMonitor = NWPathMonitor()
-    private let pathQueue = DispatchQueue(label: "menu.monitor.path")
     private let samplingQueue = DispatchQueue(label: "menu.monitor.sample")
     private var timer: Timer?
     private var previousCPUTicks: [UInt32]?
-    private var previousNetworkSample: (received: UInt64, sent: UInt64, time: Date)?
 
     init() {
         gpuInfo = Self.currentGPUInfo()
-
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            Task { @MainActor in
-                guard let self else { return }
-                if path.status == .satisfied {
-                    if path.usesInterfaceType(.wiredEthernet) {
-                        self.networkStatusText = "Ethernet"
-                    } else if path.usesInterfaceType(.wifi) {
-                        self.networkStatusText = "Wi‑Fi"
-                    } else if path.usesInterfaceType(.cellular) {
-                        self.networkStatusText = "Cellular"
-                    } else {
-                        self.networkStatusText = "Online"
-                    }
-                } else {
-                    self.networkStatusText = "Offline"
-                }
-            }
-        }
-        pathMonitor.start(queue: pathQueue)
 
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -250,7 +154,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
 
     deinit {
         timer?.invalidate()
-        pathMonitor.cancel()
     }
 
     func refresh() {
@@ -271,7 +174,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
             let cpuUsage = Self.readSystemCPUUsage(previousTicks: &self.previousCPUTicks)
             let memory = Self.readMemoryUsage(totalMemory: totalMemory)
             let diskInfo = Self.readDiskInfo()
-            let networkSpeed = Self.readNetworkSpeed(previousSample: &self.previousNetworkSample)
             let powerInfo = Self.readPowerInfo()
             let topRows = Self.readTopRows(mode: topMode, limit: processLimit, appByPID: appByPID)
 
@@ -280,7 +182,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
                 self.memoryUsedBytes = memory.used
                 self.memoryTotalBytes = memory.total
                 self.diskInfo = diskInfo
-                self.networkSpeed = networkSpeed
                 self.powerInfo = powerInfo
                 self.topRows = topRows
             }
@@ -355,69 +256,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
 
         let usedPages = UInt64(vmStats.active_count + vmStats.inactive_count + vmStats.wire_count + vmStats.compressor_page_count)
         return (usedPages * UInt64(pageSize), totalMemory)
-    }
-
-    private static func readNetworkSpeed(previousSample: inout (received: UInt64, sent: UInt64, time: Date)?) -> NetworkSpeed {
-        // Try to get network interface data using getifaddrs
-        var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPointer) == 0, let firstAddress = ifaddrPointer else {
-            return NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
-        }
-        defer { freeifaddrs(ifaddrPointer) }
-
-        var totalReceived: UInt64 = 0
-        var totalSent: UInt64 = 0
-        var pointer: UnsafeMutablePointer<ifaddrs>? = firstAddress
-
-        // Count the number of valid interfaces
-        var interfaceCount = 0
-        while let current = pointer {
-            let interface = current.pointee
-            defer { pointer = interface.ifa_next }
-
-            let flags = Int32(interface.ifa_flags)
-            let isUp = (flags & IFF_UP) != 0
-            let isLoopback = (flags & IFF_LOOPBACK) != 0
-            
-            if isUp && !isLoopback {
-                interfaceCount += 1
-                if interface.ifa_addr?.pointee.sa_family == UInt8(AF_LINK),
-                   let data = interface.ifa_data {
-                    let networkData = data.assumingMemoryBound(to: if_data64.self).pointee
-                    totalReceived += UInt64(networkData.ifi_ibytes)
-                    totalSent += UInt64(networkData.ifi_obytes)
-                }
-            }
-        }
-
-        // If no valid interfaces found, return zero
-        if interfaceCount == 0 {
-            return NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
-        }
-
-        let now = Date()
-        
-        // Handle first measurement - initialize but don't return 0 immediately
-        if previousSample == nil {
-            // Initialize with current values for the next calculation
-            previousSample = (totalReceived, totalSent, now)
-            return NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
-        }
-        
-        // Calculate speed based on difference
-        let elapsed = now.timeIntervalSince(previousSample!.time)
-        
-        // If no time has passed or elapsed is 0, return 0
-        if elapsed <= 0 {
-            return NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
-        }
-
-        let download = Double(max(Int64(totalReceived) - Int64(previousSample!.received), 0)) / elapsed
-        let upload = Double(max(Int64(totalSent) - Int64(previousSample!.sent), 0)) / elapsed
-        
-        // Update the previous sample for next calculation
-        previousSample = (totalReceived, totalSent, now)
-        return NetworkSpeed(downloadBytesPerSecond: download, uploadBytesPerSecond: upload)
     }
 
     private static func readDiskInfo() -> DiskInfo {
@@ -536,8 +374,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
             return readCPURows(limit: limit, appByPID: appByPID)
         case .ram:
             return readRAMRows(limit: limit, appByPID: appByPID)
-        case .network:
-            return readNetworkRows(limit: limit, appByPID: appByPID)
         }
     }
 
@@ -581,62 +417,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
                     sortValue: Double(snapshot.memoryBytes)
                 )
             }
-    }
-
-    private static func readNetworkRows(limit: Int, appByPID: [Int32: String]) -> [RankedAppUsage] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        process.arguments = ["-P", "-L", "1", "-d", "-n", "-x", "-j", "bytes_in,bytes_out"]
-
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = Pipe()
-
-        do {
-            try process.run()
-        } catch {
-            return []
-        }
-
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return [] }
-
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        guard let text = String(data: data, encoding: .utf8) else { return [] }
-
-        var rows: [RankedAppUsage] = []
-        let lines = text.split(whereSeparator: \.isNewline)
-
-        for line in lines.dropFirst() {
-            let columns = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-            guard columns.count > 5 else { continue }
-
-            let processField = columns[1]
-            guard let pid = parsePID(from: processField),
-                  let bytesIn = Double(columns[4]),
-                  let bytesOut = Double(columns[5]) else {
-                continue
-            }
-
-            let totalBytes = bytesIn + bytesOut
-            guard totalBytes > 0 else { continue }
-
-            let fallbackName = cleanedNettopProcessName(processField)
-            let appName = appByPID[pid] ?? fallbackName
-            let secondary = "↓ \(speedString(bytesIn))  ↑ \(speedString(bytesOut))"
-            rows.append(RankedAppUsage(
-                id: pid,
-                name: appName,
-                primaryText: speedString(totalBytes),
-                secondaryText: secondary,
-                sortValue: totalBytes
-            ))
-        }
-
-        return rows
-            .sorted { lhs, rhs in lhs.sortValue > rhs.sortValue }
-            .prefix(limit)
-            .map { $0 }
     }
 
     private static func readProcessSnapshots(appByPID: [Int32: String]) -> [ProcessSnapshot] {
@@ -695,18 +475,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
         return rawName
     }
 
-    private static func parsePID(from processField: String) -> Int32? {
-        guard let dotIndex = processField.lastIndex(of: ".") else { return nil }
-        let pidText = processField[processField.index(after: dotIndex)...]
-        return Int32(pidText)
-    }
-
-    private static func cleanedNettopProcessName(_ processField: String) -> String {
-        guard let dotIndex = processField.lastIndex(of: ".") else { return processField }
-        let namePart = processField[..<dotIndex]
-        return namePart.isEmpty ? processField : String(namePart)
-    }
-
     private static func percentString(_ value: Double) -> String {
         String(format: "%.1f%%", value)
     }
@@ -715,14 +483,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
         ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .memory)
     }
 
-    private static func speedString(_ bytesPerSecond: Double) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useKB, .useMB, .useGB]
-        formatter.countStyle = .binary
-        formatter.includesUnit = true
-        formatter.isAdaptive = true
-        return "\(formatter.string(fromByteCount: Int64(bytesPerSecond)))/s"
-    }
 }
 
 extension String {
@@ -852,7 +612,6 @@ struct HealthSummaryRow: View {
 
 struct ContentView: View {
     @EnvironmentObject private var monitor: SystemMonitor
-    @AppStorage("menuBarMetric") private var menuBarMetricRawValue = MenuBarMetric.cpuRam.rawValue
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -888,7 +647,6 @@ struct ContentView: View {
                     secondaryText: monitor.diskInfo.totalBytes > 0 ? "\(Self.byteString(monitor.diskInfo.freeBytes)) free" : "",
                     mode: .usage
                 )
-                MetricRow(label: "Network", value: networkSummaryText)
                 UsageBarRow(
                     label: "Power",
                     fraction: powerFraction,
@@ -900,13 +658,6 @@ struct ContentView: View {
             }
 
             Divider()
-
-            Picker("Menu bar", selection: menuBarMetricBinding) {
-                ForEach(MenuBarMetric.allCases) { metric in
-                    Text(metric.title).tag(metric)
-                }
-            }
-            .pickerStyle(.menu)
 
             Picker("Top list", selection: Binding(
                 get: { monitor.topMode },
@@ -959,14 +710,6 @@ struct ContentView: View {
         .frame(width: 380)
     }
 
-    private var menuBarMetricBinding: Binding<MenuBarMetric> {
-        Binding {
-            MenuBarMetric(rawValue: menuBarMetricRawValue) ?? .cpuRam
-        } set: { metric in
-            menuBarMetricRawValue = metric.rawValue
-        }
-    }
-
     private var health: SystemHealth {
         SystemHealth.current(
             cpuUsage: monitor.cpuUsage,
@@ -984,10 +727,6 @@ struct ContentView: View {
     private var powerFraction: Double {
         guard let percentage = monitor.powerInfo.percentage else { return 0 }
         return min(max(Double(percentage) / 100, 0), 1)
-    }
-
-    private var networkSummaryText: String {
-        "\(monitor.networkStatusText)  ↓ \(Self.speedString(monitor.networkSpeed.downloadBytesPerSecond))  ↑ \(Self.speedString(monitor.networkSpeed.uploadBytesPerSecond))"
     }
 
     private func percentString(_ value: Double) -> String {
@@ -1021,44 +760,25 @@ struct ContentView: View {
         ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .memory)
     }
 
-    private static func speedString(_ bytesPerSecond: Double) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useKB, .useMB, .useGB]
-        formatter.countStyle = .binary
-        formatter.includesUnit = true
-        formatter.isAdaptive = true
-        return "\(formatter.string(fromByteCount: Int64(bytesPerSecond)))/s"
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
     }
 }
 
 @main
 struct MenuMonitorApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var monitor = SystemMonitor()
-    @AppStorage("menuBarMetric") private var menuBarMetricRawValue = MenuBarMetric.cpuRam.rawValue
 
     var body: some Scene {
-        MenuBarExtra {
+        WindowGroup("MenuMonitor") {
             ContentView()
                 .environmentObject(monitor)
-        } label: {
-            Label(labelText, systemImage: "waveform.path.ecg")
-                .labelStyle(.titleAndIcon)
-                .monospacedDigit()
         }
-        .menuBarExtraStyle(.window)
-    }
-
-    private var labelText: String {
-        let ramPercent = monitor.memoryTotalBytes > 0
-            ? Double(monitor.memoryUsedBytes) / Double(monitor.memoryTotalBytes) * 100.0
-            : 0
-        let metric = MenuBarMetric(rawValue: menuBarMetricRawValue) ?? .cpuRam
-        return metric.labelText(
-            cpuUsage: monitor.cpuUsage,
-            ramPercent: ramPercent,
-            diskFraction: monitor.diskInfo.usedFraction,
-            powerInfo: monitor.powerInfo,
-            networkSpeed: monitor.networkSpeed
-        )
+        .windowResizability(.contentSize)
     }
 }
