@@ -48,12 +48,15 @@ struct DiskInfo {
     }
 }
 
+struct NetworkSpeed {
+    let downloadBytesPerSecond: Double
+    let uploadBytesPerSecond: Double
+}
+
 enum TopMode: String, CaseIterable, Identifiable {
     case cpu
     case ram
     case network
-    case gpu
-    case power
 
     var id: String { rawValue }
 
@@ -62,29 +65,137 @@ enum TopMode: String, CaseIterable, Identifiable {
         case .cpu: return "CPU"
         case .ram: return "RAM"
         case .network: return "Network"
-        case .gpu: return "GPU"
-        case .power: return "Power"
+        }
+    }
+}
+
+enum MenuBarMetric: String, CaseIterable, Identifiable {
+    case cpuRam
+    case cpu
+    case ram
+    case disk
+    case battery
+    case network
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cpuRam: return "CPU / RAM"
+        case .cpu: return "CPU"
+        case .ram: return "RAM"
+        case .disk: return "Disk"
+        case .battery: return "Battery"
+        case .network: return "Network"
+        }
+    }
+}
+
+struct SystemHealth {
+    let title: String
+    let detail: String
+    let systemImage: String
+    let color: Color
+
+    static func current(
+        cpuUsage: Double,
+        ramFraction: Double,
+        diskFraction: Double,
+        powerInfo: PowerInfo
+    ) -> SystemHealth {
+        if cpuUsage >= 90 {
+            return SystemHealth(
+                title: "CPU is under heavy load",
+                detail: "Check the top CPU apps below.",
+                systemImage: "exclamationmark.triangle.fill",
+                color: .red
+            )
+        }
+
+        if ramFraction >= 0.9 {
+            return SystemHealth(
+                title: "Memory is almost full",
+                detail: "Sort by RAM to find the biggest apps.",
+                systemImage: "memorychip.fill",
+                color: .orange
+            )
+        }
+
+        if diskFraction >= 0.9 {
+            return SystemHealth(
+                title: "Disk space is running low",
+                detail: "Free space soon to keep macOS responsive.",
+                systemImage: "externaldrive.fill",
+                color: .orange
+            )
+        }
+
+        if powerInfo.isOnBattery, let percentage = powerInfo.percentage, percentage <= 20 {
+            return SystemHealth(
+                title: "Battery is low",
+                detail: "Plug in soon or reduce heavy apps.",
+                systemImage: "battery.25",
+                color: .orange
+            )
+        }
+
+        switch cpuUsage {
+        case 70..<90:
+            return SystemHealth(
+                title: "Mac is working hard",
+                detail: "A few apps are using more resources.",
+                systemImage: "gauge.medium",
+                color: .orange
+            )
+        default:
+            return SystemHealth(
+                title: "Mac looks healthy",
+                detail: "No major resource pressure right now.",
+                systemImage: "checkmark.circle.fill",
+                color: .green
+            )
+        }
+    }
+}
+
+extension MenuBarMetric {
+    func labelText(
+        cpuUsage: Double,
+        ramPercent: Double,
+        diskFraction: Double,
+        powerInfo: PowerInfo,
+        networkSpeed: NetworkSpeed
+    ) -> String {
+        switch self {
+        case .cpuRam:
+            return "\(Self.percent(cpuUsage)) / \(Self.percent(ramPercent))"
+        case .cpu:
+            return "CPU \(Self.percent(cpuUsage))"
+        case .ram:
+            return "RAM \(Self.percent(ramPercent))"
+        case .disk:
+            return "Disk \(Self.percent(diskFraction * 100))"
+        case .battery:
+            if let percentage = powerInfo.percentage {
+                return "Bat \(percentage)%"
+            }
+            return powerInfo.stateText
+        case .network:
+            return "↓ \(Self.speed(networkSpeed.downloadBytesPerSecond))"
         }
     }
 
-    var isSupported: Bool {
-        switch self {
-        case .cpu, .ram, .network:
-            return true
-        case .gpu, .power:
-            return false
-        }
+    private static func percent(_ value: Double) -> String {
+        String(format: "%.0f%%", value)
     }
 
-    var unsupportedMessage: String {
-        switch self {
-        case .gpu:
-            return "Live per-app GPU ranking is not exposed by public macOS APIs."
-        case .power:
-            return "Live per-app power ranking is not exposed by public macOS APIs."
-        case .cpu, .ram, .network:
-            return ""
-        }
+    private static func speed(_ bytesPerSecond: Double) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.countStyle = .binary
+        formatter.includesUnit = true
+        formatter.isAdaptive = true
+        return "\(formatter.string(fromByteCount: Int64(bytesPerSecond)))/s"
     }
 }
 
@@ -94,6 +205,7 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
     @Published var memoryTotalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     @Published var diskInfo = DiskInfo(totalBytes: 0, freeBytes: 0)
     @Published var networkStatusText: String = "Checking…"
+    @Published var networkSpeed = NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
     @Published var powerInfo = PowerInfo(isOnBattery: false, percentage: nil, stateText: "Unknown")
     @Published var gpuInfo: GPUInfo?
     @Published var topRows: [RankedAppUsage] = []
@@ -159,7 +271,7 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
             let cpuUsage = Self.readSystemCPUUsage(previousTicks: &self.previousCPUTicks)
             let memory = Self.readMemoryUsage(totalMemory: totalMemory)
             let diskInfo = Self.readDiskInfo()
-            _ = Self.readNetworkSpeed(previousSample: &self.previousNetworkSample)
+            let networkSpeed = Self.readNetworkSpeed(previousSample: &self.previousNetworkSample)
             let powerInfo = Self.readPowerInfo()
             let topRows = Self.readTopRows(mode: topMode, limit: processLimit, appByPID: appByPID)
 
@@ -168,6 +280,7 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
                 self.memoryUsedBytes = memory.used
                 self.memoryTotalBytes = memory.total
                 self.diskInfo = diskInfo
+                self.networkSpeed = networkSpeed
                 self.powerInfo = powerInfo
                 self.topRows = topRows
             }
@@ -244,11 +357,11 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
         return (usedPages * UInt64(pageSize), totalMemory)
     }
 
-    private static func readNetworkSpeed(previousSample: inout (received: UInt64, sent: UInt64, time: Date)?) -> (download: Double, upload: Double) {
+    private static func readNetworkSpeed(previousSample: inout (received: UInt64, sent: UInt64, time: Date)?) -> NetworkSpeed {
         // Try to get network interface data using getifaddrs
         var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPointer) == 0, let firstAddress = ifaddrPointer else {
-            return (0, 0)
+            return NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
         }
         defer { freeifaddrs(ifaddrPointer) }
 
@@ -279,7 +392,7 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
 
         // If no valid interfaces found, return zero
         if interfaceCount == 0 {
-            return (0, 0)
+            return NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
         }
 
         let now = Date()
@@ -288,7 +401,7 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
         if previousSample == nil {
             // Initialize with current values for the next calculation
             previousSample = (totalReceived, totalSent, now)
-            return (0, 0) // Return 0 for first measurement, which is expected
+            return NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
         }
         
         // Calculate speed based on difference
@@ -296,7 +409,7 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
         
         // If no time has passed or elapsed is 0, return 0
         if elapsed <= 0 {
-            return (0, 0)
+            return NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
         }
 
         let download = Double(max(Int64(totalReceived) - Int64(previousSample!.received), 0)) / elapsed
@@ -304,7 +417,7 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
         
         // Update the previous sample for next calculation
         previousSample = (totalReceived, totalSent, now)
-        return (download, upload)
+        return NetworkSpeed(downloadBytesPerSecond: download, uploadBytesPerSecond: upload)
     }
 
     private static func readDiskInfo() -> DiskInfo {
@@ -425,8 +538,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
             return readRAMRows(limit: limit, appByPID: appByPID)
         case .network:
             return readNetworkRows(limit: limit, appByPID: appByPID)
-        case .gpu, .power:
-            return []
         }
     }
 
@@ -638,6 +749,9 @@ struct MetricRow: View {
             Spacer()
             Text(value)
                 .monospacedDigit()
+                .multilineTextAlignment(.trailing)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
     }
 }
@@ -712,13 +826,45 @@ struct UsageBarRow: View {
     }
 }
 
+struct HealthSummaryRow: View {
+    let health: SystemHealth
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: health.systemImage)
+                .foregroundStyle(health.color)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(health.title)
+                    .font(.subheadline.weight(.semibold))
+                Text(health.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var monitor: SystemMonitor
+    @AppStorage("menuBarMetric") private var menuBarMetricRawValue = MenuBarMetric.cpuRam.rawValue
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("MenuMonitor")
-                .font(.headline)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("MenuMonitor")
+                    .font(.headline)
+                Text("Find what is slowing down your Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HealthSummaryRow(health: health)
 
             VStack(spacing: 8) {
                 UsageBarRow(
@@ -742,7 +888,7 @@ struct ContentView: View {
                     secondaryText: monitor.diskInfo.totalBytes > 0 ? "\(Self.byteString(monitor.diskInfo.freeBytes)) free" : "",
                     mode: .usage
                 )
-                MetricRow(label: "Network", value: monitor.networkStatusText)
+                MetricRow(label: "Network", value: networkSummaryText)
                 UsageBarRow(
                     label: "Power",
                     fraction: powerFraction,
@@ -754,6 +900,13 @@ struct ContentView: View {
             }
 
             Divider()
+
+            Picker("Menu bar", selection: menuBarMetricBinding) {
+                ForEach(MenuBarMetric.allCases) { metric in
+                    Text(metric.title).tag(metric)
+                }
+            }
+            .pickerStyle(.menu)
 
             Picker("Top list", selection: Binding(
                 get: { monitor.topMode },
@@ -768,11 +921,7 @@ struct ContentView: View {
             Text("Top 5 apps by \(monitor.topMode.title)")
                 .font(.subheadline.weight(.semibold))
 
-            if !monitor.topMode.isSupported {
-                Text(monitor.topMode.unsupportedMessage)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if monitor.topRows.isEmpty {
+            if monitor.topRows.isEmpty {
                 Text("No active apps found right now.")
                     .foregroundStyle(.secondary)
             } else {
@@ -810,6 +959,23 @@ struct ContentView: View {
         .frame(width: 380)
     }
 
+    private var menuBarMetricBinding: Binding<MenuBarMetric> {
+        Binding {
+            MenuBarMetric(rawValue: menuBarMetricRawValue) ?? .cpuRam
+        } set: { metric in
+            menuBarMetricRawValue = metric.rawValue
+        }
+    }
+
+    private var health: SystemHealth {
+        SystemHealth.current(
+            cpuUsage: monitor.cpuUsage,
+            ramFraction: ramFraction,
+            diskFraction: monitor.diskInfo.usedFraction,
+            powerInfo: monitor.powerInfo
+        )
+    }
+
     private var ramFraction: Double {
         guard monitor.memoryTotalBytes > 0 else { return 0 }
         return min(max(Double(monitor.memoryUsedBytes) / Double(monitor.memoryTotalBytes), 0), 1)
@@ -818,6 +984,10 @@ struct ContentView: View {
     private var powerFraction: Double {
         guard let percentage = monitor.powerInfo.percentage else { return 0 }
         return min(max(Double(percentage) / 100, 0), 1)
+    }
+
+    private var networkSummaryText: String {
+        "\(monitor.networkStatusText)  ↓ \(Self.speedString(monitor.networkSpeed.downloadBytesPerSecond))  ↑ \(Self.speedString(monitor.networkSpeed.uploadBytesPerSecond))"
     }
 
     private func percentString(_ value: Double) -> String {
@@ -864,6 +1034,7 @@ struct ContentView: View {
 @main
 struct MenuMonitorApp: App {
     @StateObject private var monitor = SystemMonitor()
+    @AppStorage("menuBarMetric") private var menuBarMetricRawValue = MenuBarMetric.cpuRam.rawValue
 
     var body: some Scene {
         MenuBarExtra {
@@ -878,11 +1049,16 @@ struct MenuMonitorApp: App {
     }
 
     private var labelText: String {
-        let cpu = String(format: "%.0f%%", monitor.cpuUsage)
         let ramPercent = monitor.memoryTotalBytes > 0
             ? Double(monitor.memoryUsedBytes) / Double(monitor.memoryTotalBytes) * 100.0
             : 0
-        let ram = String(format: "%.0f%%", ramPercent)
-        return "\(cpu) / \(ram)"
+        let metric = MenuBarMetric(rawValue: menuBarMetricRawValue) ?? .cpuRam
+        return metric.labelText(
+            cpuUsage: monitor.cpuUsage,
+            ramPercent: ramPercent,
+            diskFraction: monitor.diskInfo.usedFraction,
+            powerInfo: monitor.powerInfo,
+            networkSpeed: monitor.networkSpeed
+        )
     }
 }
