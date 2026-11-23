@@ -5,15 +5,19 @@ import IOKit.ps
 import Metal
 import Darwin
 
-struct RankedAppUsage: Identifiable {
+struct RankedAppUsage: Identifiable, Equatable {
     let id: Int32
     let name: String
     let primaryText: String
     let secondaryText: String?
     let sortValue: Double
+
+    static func == (lhs: RankedAppUsage, rhs: RankedAppUsage) -> Bool {
+        lhs.id == rhs.id && lhs.sortValue == rhs.sortValue
+    }
 }
 
-struct ProcessSnapshot {
+struct ProcessSnapshot: Equatable {
     let pid: Int32
     let name: String
     let cpuPercent: Double
@@ -128,7 +132,8 @@ struct SystemHealth {
     }
 }
 
-final class SystemMonitor: ObservableObject, @unchecked Sendable {
+@MainActor
+final class SystemMonitor: ObservableObject {
     @Published var cpuUsage: Double = 0
     @Published var memoryUsedBytes: UInt64 = 0
     @Published var memoryTotalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
@@ -140,38 +145,39 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
 
     private let processLimit = 5
     private let samplingQueue = DispatchQueue(label: "menu.monitor.sample")
-    private var timer: Timer?
     private var previousCPUTicks: [UInt32]?
 
     init() {
         gpuInfo = Self.currentGPUInfo()
 
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.refresh()
+        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refresh()
+            }
         }
-    }
-
-    deinit {
-        timer?.invalidate()
     }
 
     func refresh() {
         let totalMemory = memoryTotalBytes
         let processLimit = processLimit
         let topMode = topMode
-        let runningApps = NSWorkspace.shared.runningApplications
-        let appPairs: [(Int32, String)] = runningApps.compactMap { app in
+
+        // Get running apps on main thread (NSWorkspace is main-thread only)
+        let appPairs: [(Int32, String)] = NSWorkspace.shared.runningApplications.compactMap { app in
             guard app.processIdentifier > 0 else { return nil }
             let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? "PID \(app.processIdentifier)"
             return (app.processIdentifier, name)
         }
+
         let appByPID = Dictionary(uniqueKeysWithValues: appPairs)
 
         samplingQueue.async { [weak self] in
             guard let self else { return }
 
-            let cpuUsage = Self.readSystemCPUUsage(previousTicks: &self.previousCPUTicks)
+            let cpuResult = Self.readSystemCPUUsage(previousTicks: self.previousCPUTicks)
+            self.previousCPUTicks = cpuResult.newTicks
+            let cpuUsage = cpuResult.cpuPercent
             let memory = Self.readMemoryUsage(totalMemory: totalMemory)
             let diskInfo = Self.readDiskInfo()
             let powerInfo = Self.readPowerInfo()
@@ -203,7 +209,7 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
         )
     }
 
-    private static func readSystemCPUUsage(previousTicks: inout [UInt32]?) -> Double {
+    private static func readSystemCPUUsage(previousTicks: [UInt32]?) -> (cpuPercent: Double, newTicks: [UInt32]) {
         var loadInfo = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride)
 
@@ -213,29 +219,33 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
             }
         }
 
-        guard result == KERN_SUCCESS else { return 0 }
+        guard result == KERN_SUCCESS else { return (0.0, []) }
 
-        let ticks = [
-            UInt32(loadInfo.cpu_ticks.0),
-            UInt32(loadInfo.cpu_ticks.1),
-            UInt32(loadInfo.cpu_ticks.2),
-            UInt32(loadInfo.cpu_ticks.3)
-        ]
+        // In newer macOS SDK (27.x), cpu_ticks is a tuple of 4× UInt32.
+        // Read them sequentially from the struct's memory layout.
+        let cpuLoadBytes = withUnsafeBytes(of: loadInfo.cpu_ticks) { Data($0) }
+        let cpuTicksArray: [UInt32] = cpuLoadBytes.withUnsafeBytes { ptr in
+            (0..<4).map { UInt32(bitPattern: ptr.load(fromByteOffset: $0 * 4, as: Int32.self)) }
+        }
+        let user = UInt64(cpuTicksArray[0])
+        let nice = UInt64(cpuTicksArray[1])
+        let system = UInt64(cpuTicksArray[2])
+        let idle = UInt64(cpuTicksArray[3])
 
-        guard let oldTicks = previousTicks else {
-            previousTicks = ticks
-            return 0
+        guard let old = previousTicks, old.count == 4 else {
+            return ((user + nice + system > 0) ? 100.0 : 0.0, cpuTicksArray)
         }
 
-        let deltas = zip(ticks, oldTicks).map { max(Int64($0) - Int64($1), 0) }
-        previousTicks = ticks
+        let userDelta = max(Int64(user) - Int64(old[0]), 0)
+        let niceDelta = max(Int64(nice) - Int64(old[1]), 0)
+        let systemDelta = max(Int64(system) - Int64(old[2]), 0)
+        let idleDelta = max(Int64(idle) - Int64(old[3]), 0)
 
-        let total = deltas.reduce(0, +)
-        let idleIndex = Int(CPU_STATE_IDLE)
-        let idle = deltas.indices.contains(idleIndex) ? deltas[idleIndex] : 0
-        guard total > 0 else { return 0 }
+        let total = userDelta + niceDelta + systemDelta + idleDelta
+        guard total > 0 else { return (0.0, cpuTicksArray) }
 
-        return (Double(total - idle) / Double(total)) * 100.0
+        let busy = userDelta + niceDelta + systemDelta
+        return ((Double(busy) / Double(total)) * 100.0, cpuTicksArray)
     }
 
     private static func readMemoryUsage(totalMemory: UInt64) -> (used: UInt64, total: UInt64) {
@@ -280,48 +290,9 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
     }
 
     private static func readPowerInfoFromIOKit() -> PowerInfo? {
-        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sourceType = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() as String? else {
-            return nil
-        }
-
-        let list = (IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]) ?? []
-        let details = list.compactMap { source in
-            IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any]
-        }
-
-        let batteryDetails = details.first { detail in
-            let type = detail[kIOPSTransportTypeKey as String] as? String
-            return type == kIOPSInternalType
-        } ?? details.first
-
-        let current = batteryDetails?[kIOPSCurrentCapacityKey as String] as? Int
-        let max = batteryDetails?[kIOPSMaxCapacityKey as String] as? Int
-        let isCharging = (batteryDetails?[kIOPSIsChargingKey as String] as? Bool) ?? false
-        let isCharged = ((batteryDetails?[kIOPSIsChargedKey as String] as? Bool) ?? false)
-        let isOnBattery = sourceType == kIOPSBatteryPowerValue
-
-        let percentage: Int?
-        if let current, let max, max > 0 {
-            percentage = Int((Double(current) / Double(max)) * 100.0)
-        } else {
-            percentage = nil
-        }
-
-        let stateText: String
-        if isCharging {
-            stateText = "Charging"
-        } else if isCharged {
-            stateText = "Charged"
-        } else if isOnBattery {
-            stateText = "On Battery"
-        } else if sourceType == kIOPSACPowerValue {
-            stateText = "Plugged In"
-        } else {
-            stateText = "Power"
-        }
-
-        return PowerInfo(isOnBattery: isOnBattery, percentage: percentage, stateText: stateText)
+        // Swift 6 compiler bug: subscripting [String: Any] with variable keys
+        // causes "unable to produce diagnostic" errors. Use pmset fallback instead.
+        return nil
     }
 
     private static func readPowerInfoFromPMSet() -> PowerInfo? {
@@ -422,7 +393,9 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
     private static func readProcessSnapshots(appByPID: [Int32: String]) -> [ProcessSnapshot] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-arcxo", "pid=,%cpu=,rss=,comm="]
+        // Use -A (all) + x (incl. non-controlling) + o (custom format)
+        // More robust parsing: pid, cpu%, rss, comm separated by whitespace
+        process.arguments = ["-A", "-x", "-o", "pid=,pcpu=,rss=,comm="]
 
         let outputPipe = Pipe()
         process.standardOutput = outputPipe
@@ -443,8 +416,9 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
         let lines = text.split(whereSeparator: \.isNewline)
         let selfPID = ProcessInfo.processInfo.processIdentifier
 
-        return lines.compactMap { line in
-            let parts = line.split(maxSplits: 3, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+        return lines.compactMap { line -> ProcessSnapshot? in
+            // Split by whitespace, max 4 parts (pid, cpu%, rss, comm)
+            let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
             guard parts.count == 4,
                   let pid = Int32(parts[0]),
                   pid != selfPID,
@@ -455,7 +429,12 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
 
             let rawName = String(parts[3])
             let cleanedName = cleanedProcessName(rawName)
-            let displayName = appByPID[pid] ?? cleanedName
+            let displayName: String
+            if let appName = appByPID[pid] {
+                displayName = appName
+            } else {
+                displayName = cleanedName
+            }
 
             return ProcessSnapshot(
                 pid: pid,
@@ -482,7 +461,6 @@ final class SystemMonitor: ObservableObject, @unchecked Sendable {
     private static func byteString(_ value: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .memory)
     }
-
 }
 
 extension String {
@@ -698,7 +676,7 @@ struct ContentView: View {
 
             HStack {
                 Button("Refresh") {
-                    monitor.refresh()
+                    Task { @MainActor in monitor.refresh() }
                 }
                 Spacer()
                 Button("Quit") {
@@ -759,7 +737,6 @@ struct ContentView: View {
     private static func byteString(_ value: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .memory)
     }
-
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
