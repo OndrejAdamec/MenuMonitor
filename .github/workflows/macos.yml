@@ -1,0 +1,25 @@
+name: macOS build and tests
+
+on:
+  push:
+    paths: ['MenuMonitor-1/**', '.github/workflows/macos.yml']
+  pull_request:
+    paths: ['MenuMonitor-1/**', '.github/workflows/macos.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: MenuMonitor-1
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift test
+      - run: bash build_app.sh
+      - run: codesign --verify --strict MenuMonitor.app
