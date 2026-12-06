@@ -18,6 +18,7 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("Metal")
             ]
-        )
+        ),
+        .testTarget(name: "MenuMonitorTests", dependencies: ["MenuMonitor"])
     ]
 )
