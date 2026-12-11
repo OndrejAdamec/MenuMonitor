@@ -113,7 +113,7 @@ MOUNTED_BIN="$MOUNTED_APP/Contents/MacOS/$APP_NAME"
 plutil -lint "$MOUNTED_APP/Contents/Info.plist"
 cmp "$WORK/$APP_NAME.app/Contents/Info.plist" "$MOUNTED_APP/Contents/Info.plist"
 cmp "$WORK/$APP_NAME.app/Contents/MacOS/$APP_NAME" "$MOUNTED_BIN"
-"$LIPO" -verify_arch arm64 x86_64 "$MOUNTED_BIN"
+"$LIPO" "$MOUNTED_BIN" -verify_arch arm64 x86_64
 architectures="$("$LIPO" -archs "$MOUNTED_BIN")"
 [[ "$architectures" == 'arm64 x86_64' || "$architectures" == 'x86_64 arm64' ]] || die "Unexpected DMG architectures: $architectures"
 codesign --verify --deep --strict --all-architectures --verbose=2 "$MOUNTED_APP"

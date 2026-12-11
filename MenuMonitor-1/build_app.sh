@@ -111,7 +111,7 @@ ditto "$PLIST" "$STAGED_APP/Contents/Info.plist"
 UNIVERSAL="$STAGED_APP/Contents/MacOS/$APP_NAME"
 "$LIPO" -create "$STAGING/$APP_NAME-arm64" "$STAGING/$APP_NAME-x86_64" -output "$UNIVERSAL"
 chmod 755 "$UNIVERSAL"
-"$LIPO" -verify_arch arm64 x86_64 "$UNIVERSAL"
+"$LIPO" "$UNIVERSAL" -verify_arch arm64 x86_64
 architectures="$("$LIPO" -archs "$UNIVERSAL")"
 [[ "$architectures" == 'arm64 x86_64' || "$architectures" == 'x86_64 arm64' ]] || die "Unexpected universal architectures: $architectures"
 plutil -lint "$STAGED_APP/Contents/Info.plist"
