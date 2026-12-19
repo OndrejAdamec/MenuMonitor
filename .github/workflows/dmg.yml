@@ -1,0 +1,24 @@
+name: Package MenuMonitor 1.2.0 universal DMG
+on:
+  push:
+    branches: [build/dmg-1.2.0]
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Verify published universal ZIP and create disk image
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/OndrejAdamec/MenuMonitor/releases/download/v1.2.0/MenuMonitor-1.2.0-universal.zip -o universal.zip
+          echo "5a1d6aaf236aa66d6d64500e528e26f29e45cc2c02ed9c00462cc9155723c4d9  universal.zip" | shasum -a 256 -c -
+          ditto -x -k universal.zip staging
+          codesign --verify --strict --all-architectures staging/MenuMonitor.app
+          ln -s /Applications staging/Applications
+          hdiutil create -volname 'MenuMonitor 1.2.0' -srcfolder staging -fs HFS+ -format UDZO MenuMonitor-1.2.0-universal.dmg
+          hdiutil verify MenuMonitor-1.2.0-universal.dmg
+      - run: gh release upload v1.2.0 MenuMonitor-1.2.0-universal.dmg --repo OndrejAdamec/MenuMonitor
+        env:
+          GH_TOKEN: ${{ github.token }}
