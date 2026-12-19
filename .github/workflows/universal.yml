@@ -22,7 +22,8 @@ jobs:
           lipo -create "$bin" "$RUNNER_TEMP/intel" -output "$RUNNER_TEMP/universal"
           mv "$RUNNER_TEMP/universal" "$bin"
           chmod +x "$bin"
-          lipo -verify_arch arm64 x86_64 "$bin"
+          lipo -archs "$bin" | grep -w arm64
+          lipo -archs "$bin" | grep -w x86_64
           codesign --force --sign - MenuMonitor.app
           codesign --verify --strict --all-architectures MenuMonitor.app
           ditto -c -k --keepParent MenuMonitor.app ../MenuMonitor-1.2.0-universal.zip
