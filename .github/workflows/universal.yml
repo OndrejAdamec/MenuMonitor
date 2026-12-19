@@ -1,0 +1,31 @@
+name: Universal MenuMonitor 1.2.0
+on:
+  push:
+    branches: [build/universal-1.2.0]
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7b93ae91691cd55bbd02d1b80b400564fa154956
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          cd MenuMonitor-1
+          bash build_app.sh
+          swiftc -O -swift-version 6 -target x86_64-apple-macos13.0 -parse-as-library Sources/MenuMonitor/*.swift -o "$RUNNER_TEMP/intel"
+          bin=MenuMonitor.app/Contents/MacOS/MenuMonitor
+          lipo -create "$bin" "$RUNNER_TEMP/intel" -output "$RUNNER_TEMP/universal"
+          mv "$RUNNER_TEMP/universal" "$bin"
+          chmod +x "$bin"
+          lipo -verify_arch arm64 x86_64 "$bin"
+          codesign --force --sign - MenuMonitor.app
+          codesign --verify --strict --all-architectures MenuMonitor.app
+          ditto -c -k --keepParent MenuMonitor.app ../MenuMonitor-1.2.0-universal.zip
+      - run: gh release upload v1.2.0 MenuMonitor-1.2.0-universal.zip
+        env:
+          GH_TOKEN: ${{ github.token }}
