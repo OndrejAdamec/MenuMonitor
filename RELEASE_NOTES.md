@@ -1,5 +1,14 @@
 # Release Notes
 
+## v1.2.0
+
+- Automatic sampling pauses while all windows are hidden, minimized or fully covered.
+- Removed duplicate startup sampling and reset CPU measurements after wake.
+- Added CPU/RAM shortcuts in the health summary, clearer warmup feedback and Command-R refresh.
+- Added 12 regression tests.
+
+Requires macOS 13 or later. The download is locally signed and not notarized by Apple. macOS may block it on first launch.
+
 ## v1.1.0
 
 MenuMonitor v1.1.0 makes the app more useful as a quick "what is slowing down my Mac?" utility.

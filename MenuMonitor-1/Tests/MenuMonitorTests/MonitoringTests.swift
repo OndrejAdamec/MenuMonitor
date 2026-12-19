@@ -43,7 +43,7 @@ final class MonitoringTests: XCTestCase {
 
     func testHealthCannotBeHealthyWithoutFreshData() {
         var snapshot = MonitoringSnapshot()
-        XCTAssertEqual(HealthStatus.evaluate(snapshot), .unavailable)
+        XCTAssertEqual(HealthStatus.evaluate(snapshot), .warmingUp)
         snapshot.cpu.record(95)
         XCTAssertEqual(HealthStatus.evaluate(snapshot), .heavyCPU)
         snapshot.cpu.record(20)

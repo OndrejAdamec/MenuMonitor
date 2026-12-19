@@ -69,16 +69,24 @@ enum TopMode: String, CaseIterable, Identifiable, Sendable {
 struct Reading<Value: Equatable & Sendable>: Equatable, Sendable {
     private(set) var value: Value?
     private(set) var isStale = false
+    private(set) var lastAttemptFailed = false
     var current: Value? { isStale ? nil : value }
+    // No value yet and nothing has failed: the first measurement is still warming up.
+    var isPending: Bool { value == nil && !lastAttemptFailed }
 
     mutating func record(_ newValue: Value?) {
         if let newValue {
             value = newValue
             isStale = false
+            lastAttemptFailed = false
         } else {
             isStale = value != nil
+            lastAttemptFailed = true
         }
     }
+
+    // The source restarted (e.g. after wake); keep the value but stop calling it current.
+    mutating func markStale() { isStale = value != nil }
 }
 
 struct MonitoringSnapshot: Equatable, Sendable {
@@ -112,6 +120,49 @@ struct RefreshGate {
     mutating func finish() { isInFlight = false }
 }
 
+struct SamplePlan: Equatable, Sendable {
+    var system = false
+    var disk = false
+    var power = false
+    var processes = false
+}
+
+// Decides which readers run on a tick. Disk/power are only read together with a
+// system sample; each queue has at most one request in flight.
+struct SamplePlanner {
+    static let systemInterval: TimeInterval = 1
+    static let processInterval: TimeInterval = 3
+    static let powerInterval: TimeInterval = 10
+    static let diskInterval: TimeInterval = 15
+
+    private var systemGate = RefreshGate()
+    private var processGate = RefreshGate()
+    private var diskCadence = Cadence()
+    private var powerCadence = Cadence()
+
+    mutating func plan(at now: TimeInterval, force: Bool = false) -> SamplePlan {
+        var plan = SamplePlan()
+        if systemGate.begin(at: now, interval: Self.systemInterval, force: force) {
+            plan.system = true
+            plan.disk = diskCadence.due(at: now, interval: Self.diskInterval, force: force)
+            plan.power = powerCadence.due(at: now, interval: Self.powerInterval, force: force)
+        }
+        plan.processes = processGate.begin(at: now, interval: Self.processInterval, force: force)
+        return plan
+    }
+
+    mutating func systemFinished() { systemGate.finish() }
+    mutating func processesFinished() { processGate.finish() }
+}
+
+// Includes time spent asleep (unlike ProcessInfo.systemUptime), so cadences and
+// the CPU rebaseline gap see a sleep as elapsed time.
+enum MonotonicClock {
+    static func now() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
+    }
+}
+
 func formattedBytes(_ value: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .memory)
 }
@@ -132,7 +183,7 @@ enum PowerFormatting {
 }
 
 enum HealthStatus: Equatable {
-    case heavyCPU, highMemory, lowDisk, lowBattery, busyCPU, unavailable, normal
+    case heavyCPU, highMemory, lowDisk, lowBattery, busyCPU, warmingUp, unavailable, normal
 
     static func evaluate(_ snapshot: MonitoringSnapshot) -> Self {
         if let cpu = snapshot.cpu.current, cpu >= 90 { return .heavyCPU }
@@ -141,9 +192,24 @@ enum HealthStatus: Equatable {
         if let power = snapshot.power.current, power.isOnBattery,
            let percentage = power.percentage, percentage <= 20 { return .lowBattery }
         if let cpu = snapshot.cpu.current, cpu >= 70 { return .busyCPU }
-        guard snapshot.cpu.current != nil, snapshot.memory.current != nil,
-              snapshot.disk.current != nil, let power = snapshot.power.current,
-              !power.isOnBattery || power.percentage != nil else { return .unavailable }
-        return .normal
+        if let power = snapshot.power.current, power.isOnBattery, power.percentage == nil { return .unavailable }
+        // (has a current value, still waiting for its first sample)
+        let states = [(snapshot.cpu.current != nil, snapshot.cpu.isPending),
+                      (snapshot.memory.current != nil, snapshot.memory.isPending),
+                      (snapshot.disk.current != nil, snapshot.disk.isPending),
+                      (snapshot.power.current != nil, snapshot.power.isPending)]
+        if states.allSatisfy({ $0.0 }) { return .normal }
+        // Missing data only because first samples are still arriving is not a failure.
+        if states.contains(where: { !$0.0 && !$0.1 }) { return .unavailable }
+        return .warmingUp
+    }
+
+    // The process list that explains this warning, if any.
+    var suggestedTopMode: TopMode? {
+        switch self {
+        case .heavyCPU, .busyCPU: return .cpu
+        case .highMemory: return .ram
+        default: return nil
+        }
     }
 }

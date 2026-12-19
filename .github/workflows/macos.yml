@@ -7,6 +7,10 @@ on:
     paths: ['MenuMonitor-1/**', '.github/workflows/macos.yml']
   workflow_dispatch:
 
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -19,7 +23,22 @@ jobs:
         working-directory: MenuMonitor-1
     steps:
       - uses: actions/checkout@v4
-      - run: swift --version
-      - run: swift test
-      - run: bash build_app.sh
-      - run: codesign --verify --strict MenuMonitor.app
+      - run: bash verify.sh
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release MenuMonitor 1.2.0 ')
+    needs: build
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cd MenuMonitor-1
+          bash build_app.sh
+          ditto -c -k --keepParent MenuMonitor.app ../MenuMonitor-1.2.0-arm64.zip
+          cd ..
+          sed -n '/^## v1.2.0$/,/^## v1.1.0$/p' RELEASE_NOTES.md | sed '1d;$d' > notes.md
+          gh release create v1.2.0 MenuMonitor-1.2.0-arm64.zip --target "$GITHUB_SHA" --title "MenuMonitor 1.2.0" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

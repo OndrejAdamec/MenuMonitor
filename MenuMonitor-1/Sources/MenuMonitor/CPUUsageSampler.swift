@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 
 struct SystemCPUTicks: Sendable {
     let user: UInt32
@@ -62,5 +63,34 @@ struct CPUUsageSampler {
         let total = busy + idle
         guard total > 0 else { return nil }
         return Double(busy) / Double(total) * 100.0
+    }
+}
+
+// Turns raw tick reads into a Reading: fails only when ticks are unavailable,
+// rebaselines after a long gap (sleep, hidden window, outage) or an explicit
+// discontinuity, and never shows a pre-gap value as current.
+struct CPUReadingTracker {
+    static let maxGap: TimeInterval = 10
+    private var sampler = CPUUsageSampler()
+    private var lastSampleTime: TimeInterval?
+    private var hasBaseline = false
+
+    mutating func markDiscontinuity() {
+        sampler.reset()
+        lastSampleTime = nil
+        hasBaseline = false
+    }
+
+    mutating func apply(_ ticks: SystemCPUTicks?, at time: TimeInterval, to reading: inout Reading<Double>) {
+        guard let ticks else { reading.record(nil); return }
+        if let last = lastSampleTime, time - last > Self.maxGap || time < last { markDiscontinuity() }
+        lastSampleTime = time
+        let hadBaseline = hasBaseline
+        hasBaseline = true
+        if let usage = sampler.update(ticks) {
+            reading.record(usage)
+        } else if !hadBaseline {
+            reading.markStale()
+        }
     }
 }

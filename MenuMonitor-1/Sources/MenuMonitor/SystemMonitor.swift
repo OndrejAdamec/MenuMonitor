@@ -3,6 +3,12 @@ import AppKit
 import Combine
 import Metal
 
+// Owns notification tokens so they are removed when the monitor goes away.
+private final class ObserverBag: @unchecked Sendable {
+    var tokens: [(NotificationCenter, NSObjectProtocol)] = []
+    deinit { for (center, token) in tokens { center.removeObserver(token) } }
+}
+
 @MainActor
 final class SystemMonitor: ObservableObject {
     @Published private(set) var snapshot = MonitoringSnapshot()
@@ -13,14 +19,10 @@ final class SystemMonitor: ObservableObject {
     private let totalMemory = ProcessInfo.processInfo.physicalMemory
     private let systemQueue = DispatchQueue(label: "menu.monitor.system", qos: .utility)
     private let processQueue = DispatchQueue(label: "menu.monitor.processes", qos: .utility)
-    private var systemGate = RefreshGate()
-    private var processGate = RefreshGate()
-    private var diskCadence = Cadence()
-    private var powerCadence = Cadence()
-    private var cpuSampler = CPUUsageSampler()
-    private var lastCPUTime: TimeInterval?
+    private var planner = SamplePlanner()
+    private var cpuTracker = CPUReadingTracker()
     private var timerTask: Task<Void, Never>?
-    private var wasVisible = false
+    private let observers = ObserverBag()
 
     init() {
         // One-time device discovery, no GPU utilization claim.
@@ -29,14 +31,15 @@ final class SystemMonitor: ObservableObject {
                               isHeadless: device.isHeadless, hasUnifiedMemory: device.hasUnifiedMemory)
         } else { gpuInfo = nil }
         refresh()
-        timerTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(100)) }
-                catch { return }
-                guard !Task.isCancelled, let self else { return }
-                self.tick()
-            }
-        }
+        observe(NotificationCenter.default, [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSApplication.didHideNotification,
+            NSApplication.didUnhideNotification,
+            NSApplication.didBecomeActiveNotification
+        ]) { $0.updateSchedule() }
+        observe(NSWorkspace.shared.notificationCenter, [NSWorkspace.didWakeNotification]) { $0.didWake() }
+        // The window may not exist yet; the first tick stops the timer if nothing is visible.
+        startTimer()
     }
 
     deinit { timerTask?.cancel() }
@@ -45,38 +48,76 @@ final class SystemMonitor: ObservableObject {
     func setTopMode(_ mode: TopMode) { if mode != topMode { topMode = mode } }
     func refresh() { requestSamples(force: true) }
 
-    private func tick() {
+    private func observe(_ center: NotificationCenter, _ names: [Notification.Name],
+                         _ handler: @escaping @MainActor (SystemMonitor) -> Void) {
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { handler(self) } }
+            }
+            observers.tokens.append((center, token))
+        }
+    }
+
+    private var isVisible: Bool {
         let app = NSApplication.shared
-        let visible = !app.isHidden && app.windows.contains { $0.isVisible && !$0.isMiniaturized }
-        guard visible else { wasVisible = false; return }
-        let resumed = !wasVisible
-        wasVisible = true
-        requestSamples(force: resumed)
+        return !app.isHidden && app.windows.contains {
+            $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
+        }
+    }
+
+    // No timer runs while hidden/occluded; visibility notifications restart it.
+    private func updateSchedule() {
+        if isVisible {
+            guard timerTask == nil else { return }
+            // Not forced: cadences already make anything older than its interval due.
+            requestSamples(force: false)
+            startTimer()
+        } else {
+            stopTimer()
+        }
+    }
+
+    private func didWake() {
+        cpuTracker.markDiscontinuity()
+        if isVisible { refresh() }
+    }
+
+    private func startTimer() {
+        guard timerTask == nil else { return }
+        timerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(100)) }
+                catch { return }
+                guard !Task.isCancelled, let self else { return }
+                guard self.isVisible else { self.stopTimer(); return }
+                self.requestSamples(force: false)
+            }
+        }
+    }
+
+    private func stopTimer() {
+        timerTask?.cancel()
+        timerTask = nil
     }
 
     private func requestSamples(force: Bool) {
-        let now = ProcessInfo.processInfo.systemUptime
-        if systemGate.begin(at: now, interval: 1, force: force) {
-            let readDisk = diskCadence.due(at: now, interval: 15, force: force)
-            let readPower = powerCadence.due(at: now, interval: 10, force: force)
+        let plan = planner.plan(at: MonotonicClock.now(), force: force)
+        if plan.system {
             let total = totalMemory
             systemQueue.async { [weak self] in
-                let sampledAt = ProcessInfo.processInfo.systemUptime
+                let sampledAt = MonotonicClock.now()
                 let ticks = SystemCPUTicks.read()
                 let memory = SystemReaders.memory(total: total)
-                let disk = readDisk ? SystemReaders.disk() : nil
-                let power = readPower ? SystemReaders.power() : nil
+                let disk = plan.disk ? SystemReaders.disk() : nil
+                let power = plan.power ? SystemReaders.power() : nil
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.systemGate.finish()
+                    self.planner.systemFinished()
                     var next = self.snapshot
-                    // Rebaseline after long sleep/pause or a long statistics outage.
-                    if let last = self.lastCPUTime, sampledAt - last > 10 { self.cpuSampler.reset() }
-                    next.cpu.record(self.cpuSampler.update(ticks))
-                    if ticks != nil { self.lastCPUTime = sampledAt }
+                    self.cpuTracker.apply(ticks, at: sampledAt, to: &next.cpu)
                     next.memory.record(memory)
-                    if readDisk { next.disk.record(disk) }
-                    if readPower { next.power.record(power) }
+                    if plan.disk { next.disk.record(disk) }
+                    if plan.power { next.power.record(power) }
                     if next != self.snapshot { self.snapshot = next }
                 }
             }
@@ -84,7 +125,7 @@ final class SystemMonitor: ObservableObject {
 
         // Slow process enumeration cannot block the CPU/RAM queue. Only one
         // request of each kind may be in flight; manual refreshes are coalesced.
-        if processGate.begin(at: now, interval: 3, force: force) {
+        if plan.processes {
             let pairs: [(Int32, String)] = NSWorkspace.shared.runningApplications.compactMap { app in
                 guard app.processIdentifier > 0 else { return nil }
                 let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent
@@ -96,7 +137,7 @@ final class SystemMonitor: ObservableObject {
                 let result = ProcessSampler.read(appByPID: names)
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.processGate.finish()
+                    self.planner.processesFinished()
                     var next = self.rankings
                     next.record(result)
                     if next != self.rankings { self.rankings = next }

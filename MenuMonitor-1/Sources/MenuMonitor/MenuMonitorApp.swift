@@ -6,9 +6,17 @@ struct SystemHealth {
     let detail: String
     let systemImage: String
     let color: Color
+    var suggestedTopMode: TopMode? = nil
 
     static func current(_ snapshot: MonitoringSnapshot) -> Self {
-        switch HealthStatus.evaluate(snapshot) {
+        let status = HealthStatus.evaluate(snapshot)
+        var health = describe(status)
+        health.suggestedTopMode = status.suggestedTopMode
+        return health
+    }
+
+    private static func describe(_ status: HealthStatus) -> Self {
+        switch status {
         case .heavyCPU:
             return Self(title: "CPU is under heavy load", detail: "Check the top CPU processes below.",
                         systemImage: "exclamationmark.triangle.fill", color: .red)
@@ -22,8 +30,11 @@ struct SystemHealth {
             return Self(title: "Battery is low", detail: "Plug in soon or reduce heavy usage.",
                         systemImage: "battery.25", color: .orange)
         case .busyCPU:
-            return Self(title: "Mac is working hard", detail: "A few processes are using more resources.",
+            return Self(title: "Mac is working hard", detail: "Check the top CPU processes below.",
                         systemImage: "gauge.medium", color: .orange)
+        case .warmingUp:
+            return Self(title: "Measuring…", detail: "Collecting the first samples.",
+                        systemImage: "clock", color: .secondary)
         case .unavailable:
             return Self(title: "Waiting for system data", detail: "Some statistics are unavailable or stale.",
                         systemImage: "clock", color: .secondary)
@@ -124,6 +135,8 @@ struct UsageBarRow: View {
 
 struct HealthSummaryRow: View {
     let health: SystemHealth
+    var currentTopMode: TopMode? = nil
+    var showTopMode: (TopMode) -> Void = { _ in }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -141,6 +154,12 @@ struct HealthSummaryRow: View {
             }
 
             Spacer(minLength: 0)
+
+            // Make the advice actionable when the list below shows the other metric.
+            if let mode = health.suggestedTopMode, mode != currentTopMode {
+                Button("Show \(mode.title)") { showTopMode(mode) }
+                    .controlSize(.small)
+            }
         }
         .padding(.vertical, 2)
     }
@@ -160,27 +179,29 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
 
-            HealthSummaryRow(health: SystemHealth.current(monitor.snapshot))
+            HealthSummaryRow(health: SystemHealth.current(monitor.snapshot),
+                             currentTopMode: monitor.topMode,
+                             showTopMode: { monitor.setTopMode($0) })
 
             VStack(spacing: 8) {
                 UsageBarRow(
                     label: "CPU",
                     fraction: monitor.snapshot.cpu.value.map { $0 / 100 },
-                    summaryText: monitor.snapshot.cpu.value.map { "\(Int($0.rounded()))% used" } ?? "Unavailable",
-                    secondaryText: monitor.snapshot.cpu.isStale ? "Last sample" : monitor.snapshot.cpu.value.map { percentString($0) } ?? "",
+                    summaryText: monitor.snapshot.cpu.value.map { "\(Int($0.rounded()))% used" } ?? missingText(monitor.snapshot.cpu),
+                    secondaryText: monitor.snapshot.cpu.isStale ? "Last sample" : monitor.snapshot.cpu.value.map { _ in coresText } ?? "",
                     mode: .usage
                 )
                 UsageBarRow(
                     label: "RAM",
                     fraction: monitor.snapshot.memory.value?.usedFraction,
-                    summaryText: monitor.snapshot.memory.value.map { "\(Int(($0.usedFraction * 100).rounded()))% used" } ?? "Unavailable",
+                    summaryText: monitor.snapshot.memory.value.map { "\(Int(($0.usedFraction * 100).rounded()))% used" } ?? missingText(monitor.snapshot.memory),
                     secondaryText: monitor.snapshot.memory.isStale ? "Last sample" : monitor.snapshot.memory.value.map { "\(formattedBytes($0.usedBytes)) used" } ?? "",
                     mode: .usage
                 )
                 UsageBarRow(
                     label: "Disk",
                     fraction: monitor.snapshot.disk.value?.usedFraction,
-                    summaryText: monitor.snapshot.disk.value.map { "\(Int(($0.usedFraction * 100).rounded()))% used" } ?? "Unavailable",
+                    summaryText: monitor.snapshot.disk.value.map { "\(Int(($0.usedFraction * 100).rounded()))% used" } ?? missingText(monitor.snapshot.disk),
                     secondaryText: monitor.snapshot.disk.isStale ? "Last sample" : monitor.snapshot.disk.value.map { "\(formattedBytes($0.freeBytes)) free" } ?? "",
                     mode: .usage
                 )
@@ -193,7 +214,7 @@ struct ContentView: View {
                         mode: .battery
                     )
                 } else {
-                    MetricRow(label: "Power", value: monitor.snapshot.power.isStale ? "Last: \(monitor.snapshot.power.value?.stateText ?? "Unavailable")" : monitor.snapshot.power.value?.stateText ?? "Unavailable")
+                    MetricRow(label: "Power", value: monitor.snapshot.power.isStale ? "Last: \(monitor.snapshot.power.value?.stateText ?? "Unavailable")" : monitor.snapshot.power.value?.stateText ?? missingText(monitor.snapshot.power))
                 }
                 MetricRow(label: "GPU", value: gpuText(monitor.gpuInfo))
             }
@@ -208,7 +229,7 @@ struct ContentView: View {
                     Text(mode.title).tag(mode)
                 }
             }
-            .pickerStyle(.menu)
+            .pickerStyle(.segmented)
 
             Text("Top 5 processes by \(monitor.topMode.title)")
                 .font(.subheadline.weight(.semibold))
@@ -222,7 +243,8 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             if monitor.topRows.isEmpty {
-                Text(monitor.rankings.value == nil ? "Process statistics unavailable." : "No processes found.")
+                Text(monitor.rankings.value != nil ? "No processes found."
+                     : monitor.rankings.isPending ? "Measuring…" : "Process statistics unavailable.")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(monitor.topRows) { row in
@@ -249,6 +271,8 @@ struct ContentView: View {
                 Button("Refresh") {
                     monitor.refresh()
                 }
+                .keyboardShortcut("r", modifiers: .command)
+                .help("Refresh now (⌘R)")
                 Spacer()
                 Button("Quit") {
                     NSApplication.shared.terminate(nil)
@@ -259,8 +283,12 @@ struct ContentView: View {
         .frame(width: 380)
     }
 
-    private func percentString(_ value: Double) -> String {
-        String(format: "%.1f%%", value)
+    private var coresText: String {
+        "\(ProcessInfo.processInfo.activeProcessorCount) cores avg"
+    }
+
+    private func missingText<Value>(_ reading: Reading<Value>) -> String {
+        reading.isPending ? "Measuring…" : "Unavailable"
     }
 
     private func gpuText(_ info: GPUInfo?) -> String {
